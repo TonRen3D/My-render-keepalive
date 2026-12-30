@@ -1,101 +1,107 @@
 name: Ping Render Keepalive
 
-# 每22分钟自动 Ping 一次 Render 后端，防止免费版休眠
-# Render 免费版休眠阈值：15分钟无入站请求
-# GitHub Actions cron 最小粒度：5分钟，调度可能有 5-15 分钟延迟
-# 频率选择：每22分钟 ≈ 每天65次 ≈ 每月1950分钟（私有仓库2000分钟免费额度内）
+# ============================================================
+# Render 免费版 Web Service 保活（v2）
+#
+# 旧版失效原因：
+# 1) 仓库超过 60 天无活动，GitHub 自动禁用了 scheduled workflow（最后运行 2026-10-23，Disabled）
+# 2) GitHub Actions 的 cron 延迟非常严重（旧记录实际约 4~5 小时才跑一次），即使启用也远低于
+#    Render 15 分钟的休眠阈值
+# 3) 旧版 ping 的 /api/products 较重、且没有持续覆盖
+#
+# 新版思路：
+# - 每小时由 cron 拉起的任务内部循环：每 4 分钟 ping 一次 /health，持续约 56 分钟后退出
+#   → 即使 cron 延迟/丢调度，正在运行的任务也全程保持 Render 活跃（<15 分钟无请求）
+# - 任务结束前用 GITHUB_TOKEN 提交一次心跳文件（.keepalive/last-heartbeat.txt），
+#   让仓库始终有活动，避免 GitHub 的"60 天无活动自动禁用 scheduled workflow"
+# - 使用 concurrency 保证同一时刻只有一个任务运行、下一个任务排队衔接，无缝续期
+# - 公开仓库 Actions 分钟数免费，长任务无额度压力
+# ============================================================
 
 on:
   schedule:
-    # 每13分钟执行一次（分 时 日 月 周）
-    - cron: '*/13 * * * *'
-  # 支持手动触发
+    # 每 30 分钟尝试拉起一次；配合单次约 57 分钟的运行时长实现无缝衔接
+    - cron: '*/30 * * * *'
   workflow_dispatch:
-    inputs:
-      reason:
-        description: '触发原因（可选）'
-        required: false
-        default: 'manual'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: render-keepalive
+  cancel-in-progress: false
 
 jobs:
-  ping:
-    name: Ping Render Backend
+  keepalive:
+    name: Keep Render Backend Awake
     runs-on: ubuntu-latest
-    timeout-minutes: 2  # 最多2分钟，避免冷启动超时导致计费过长
+    timeout-minutes: 65
 
     steps:
-      - name: 🔍 检查配置
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: true
+
+      - name: Ping Render /health every 4 minutes (~56 min)
+        env:
+          RENDER_URL: ${{ secrets.RENDER_URL }}
         run: |
-          if [ -z "${{ secrets.RENDER_URL }}" ]; then
+          set -u
+          if [ -z "${RENDER_URL:-}" ]; then
             echo "::error::未配置 RENDER_URL Secret！请在仓库 Settings → Secrets and variables → Actions 中添加 RENDER_URL"
-            echo "示例: https://your-backend.onrender.com"
             exit 1
           fi
-          echo "目标地址: ${{ secrets.RENDER_URL }}"
 
-      - name: 📡 发送 Ping 请求
-        id: ping
-        run: |
-          URL="${{ secrets.RENDER_URL }}"
-          # 优先 ping /api/products（轻量端点，同时触发后端初始化）
-          # 如果该端点不存在，curl 会返回 404 但仍能唤醒 Render
-          PING_URL="${URL}/api/products"
+          # 去掉末尾斜杠，避免出现 //health
+          BASE="${RENDER_URL%/}"
+          PING_URL="${BASE}/health"
+          echo "目标地址: ${PING_URL}"
+          echo "循环开始: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
 
-          echo "请求地址: $PING_URL"
-          echo "开始时间: $(date '+%Y-%m-%d %H:%M:%S UTC')"
+          # 持续约 56 分钟：每 4 分钟一次（远小于 Render 15 分钟休眠阈值）
+          deadline=$(( $(date +%s) + 56 * 60 ))
+          i=0
+          while [ "$(date +%s)" -lt "$deadline" ]; do
+            i=$((i + 1))
+            START=$(date +%s%N)
+            # 冷却启动最多约 60s，重试 2 次；任何 HTTP 响应都说明实例已被唤醒
+            CODE=$(curl -s -o /dev/null -w "%{http_code}" \
+              --max-time 60 \
+              --retry 2 \
+              --retry-delay 5 \
+              --retry-connrefused \
+              "$PING_URL" 2>/dev/null || echo "000")
+            END=$(date +%s%N)
+            MS=$(( (END - START) / 1000000 ))
+            echo "[$(date -u '+%Y-%m-%d %H:%M:%S UTC')] ping#$i HTTP=$CODE ${MS}ms"
 
-          START=$(date +%s%N)
+            # 最后 4 分钟不再 sleep，保证按计划结束并立即被排队中的下一次运行接管
+            now=$(date +%s)
+            if [ $((now + 240)) -lt "$deadline" ]; then
+              sleep 240
+            else
+              break
+            fi
+          done
+          echo "循环结束: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
 
-          # curl 参数说明：
-          # -s 静默模式
-          # -o /dev/null 不输出响应体
-          # -w 输出指定格式
-          # --max-time 45 最多等待45秒（Render冷启动可能需要30-60秒）
-          # --retry 2 失败重试2次
-          # --retry-delay 5 重试间隔5秒
-          HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" \
-            --max-time 45 \
-            --retry 2 \
-            --retry-delay 5 \
-            --retry-connrefused \
-            "$PING_URL" 2>/dev/null || echo "000")
-
-          END=$(date +%s%N)
-          ELAPSED_MS=$(( (END - START) / 1000000 ))
-
-          echo "http_code=$HTTP_CODE" >> "$GITHUB_OUTPUT"
-          echo "elapsed_ms=$ELAPSED_MS" >> "$GITHUB_OUTPUT"
-
-          echo "HTTP 状态码: $HTTP_CODE"
-          echo "响应耗时: ${ELAPSED_MS}ms"
-
-          # 判断结果
-          if [ "$HTTP_CODE" = "200" ] || [ "$HTTP_CODE" = "201" ] || [ "$HTTP_CODE" = "301" ] || [ "$HTTP_CODE" = "302" ] || [ "$HTTP_CODE" = "304" ] || [ "$HTTP_CODE" = "404" ]; then
-            echo "✅ Ping 成功（Render 已响应）"
-            echo "result=success" >> "$GITHUB_OUTPUT"
-          elif [ "$HTTP_CODE" = "000" ]; then
-            echo "⚠️  请求超时或连接失败（Render 可能正在冷启动，下次 Ping 会成功）"
-            echo "result=timeout" >> "$GITHUB_OUTPUT"
-          else
-            echo "⚠️  意外状态码: $HTTP_CODE（但 Render 已被唤醒）"
-            echo "result=warning" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: 📊 输出结果摘要
-        run: |
-          echo "========================================"
-          echo "  Render Keepalive Ping 结果"
-          echo "========================================"
-          echo "时间: $(date '+%Y-%m-%d %H:%M:%S UTC')"
-          echo "目标: ${{ secrets.RENDER_URL }}"
-          echo "状态码: ${{ steps.ping.outputs.http_code }}"
-          echo "耗时: ${{ steps.ping.outputs.elapsed_ms }}ms"
-          echo "结果: ${{ steps.ping.outputs.result }}"
-          echo "========================================"
-
-      - name: 💾 记录 Ping 历史（可选）
+      - name: Heartbeat commit (prevent 60-day scheduled workflow auto-disable)
         if: always()
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          # 将最近一次 Ping 结果追加到日志（仅在当前工作流运行内有效）
-          echo "[$(date '+%Y-%m-%d %H:%M:%S')] HTTP=${{ steps.ping.outputs.http_code }} Time=${{ steps.ping.outputs.elapsed_ms }}ms Result=${{ steps.ping.outputs.result }}" >> ping-history.log
-          cat ping-history.log
+          set -e
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          mkdir -p .keepalive
+          printf 'last_ping_run: %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" > .keepalive/last-heartbeat.txt
+          git add .keepalive/last-heartbeat.txt
+          if git diff --cached --quiet; then
+            echo "心跳文件无变化，跳过提交"
+            exit 0
+          fi
+          git commit -m "chore: keepalive heartbeat [skip ci]"
+          BRANCH="${GITHUB_REF_NAME:-main}"
+          git pull --rebase origin "$BRANCH" || true
+          git push origin "HEAD:$BRANCH"
